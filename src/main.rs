@@ -89,81 +89,6 @@ fn require_registered(socket: &SocketRef, st: &AppState) -> Option<String> {
 #[derive(Deserialize)]
 struct RegisterPayload {
     username: Option<String>,
-    #[serde(default, rename = "recoveryPassword")]
-    recovery_password: Option<String>,
-}
-
-fn supabase_url() -> String {
-    std::env::var("ZCHAT_SUPABASE_URL")
-        .unwrap_or_else(|_| "https://mttbznhwfedroiylqykc.supabase.co".to_string())
-}
-
-fn supabase_anon_key() -> String {
-    std::env::var("ZCHAT_SUPABASE_ANON_KEY").unwrap_or_else(|_| {
-        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im10dGJ6bmh3ZmVkcm9peWxxeWtjIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODU0NzkyMDIsImV4cCI6MjEwMTA1NTIwMn0.P7tsvdH-C3WThy81d3cWj0poQNANVsPmF4qVb1Bvruo".to_string()
-    })
-}
-
-/// Login already proves this password. The call server asks Supabase the same
-/// question and never treats the browser's username as enough.
-async fn recovery_password_matches(username: &str, password: &str) -> bool {
-    if username.is_empty() || password.is_empty() {
-        return false;
-    }
-    let client = match reqwest::Client::builder().timeout(std::time::Duration::from_secs(8)).build() {
-        Ok(c) => c,
-        Err(e) => {
-            warn!("[register] http client: {e}");
-            return false;
-        }
-    };
-    let url = format!("{}/rest/v1/rpc/verify_login", supabase_url());
-    let key = supabase_anon_key();
-    let response = client
-        .post(url)
-        .header("apikey", &key)
-        .header("authorization", format!("Bearer {key}"))
-        .header("accept", "application/vnd.pgrst.object+json")
-        .json(&json!({
-            "p_username": username,
-            "p_recovery_password": password,
-        }))
-        .send()
-        .await;
-    let response = match response {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("[register] verify_login request failed: {e}");
-            return false;
-        }
-    };
-    if !response.status().is_success() {
-        warn!("[register] verify_login status={}", response.status());
-        return false;
-    }
-    let body: Value = match response.json().await {
-        Ok(v) => v,
-        Err(e) => {
-            warn!("[register] verify_login body: {e}");
-            return false;
-        }
-    };
-    match &body {
-        Value::Object(map) => row_matches(map, username),
-        Value::Array(rows) => rows
-            .first()
-            .and_then(|row| row.as_object())
-            .map(|map| row_matches(map, username))
-            .unwrap_or(false),
-        _ => false,
-    }
-}
-
-fn row_matches(map: &serde_json::Map<String, Value>, username: &str) -> bool {
-    match map.get("username").and_then(|u| u.as_str()) {
-        Some(name) => norm(name) == norm(username),
-        None => map.get("id").is_some() || map.get("user_id").is_some(),
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -274,30 +199,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         socket.on(
             "register",
             |socket: SocketRef, io: SocketIo, Data(data): Data<RegisterPayload>, state: State<AppState>| async move {
-                let shown = data.username.unwrap_or_default();
-                let shown = shown.trim().to_string();
-                let username = norm(&shown);
-                if username.is_empty() {
+                let Some(username) = data
+                    .username
+                    .as_deref()
+                    .map(norm)
+                    .filter(|s| !s.is_empty())
+                else {
                     let _ = socket.emit(
                         "register_error",
                         json!({ "message": "username required" }),
                     );
                     return;
                 };
-
-                let password = data.recovery_password.unwrap_or_default();
-                let mut proved = recovery_password_matches(&shown, &password).await;
-                if !proved && shown != username {
-                    proved = recovery_password_matches(&username, &password).await;
-                }
-                if !proved {
-                    warn!("[register] rejected user={username}");
-                    let _ = socket.emit(
-                        "register_error",
-                        json!({ "message": "login required" }),
-                    );
-                    return;
-                }
 
                 let sid = socket.id.to_string();
 
