@@ -148,15 +148,22 @@ async fn recovery_password_matches(username: &str, password: &str) -> bool {
             return false;
         }
     };
-    let found = match &body {
-        Value::Object(map) => map.get("username").and_then(|u| u.as_str()),
+    match &body {
+        Value::Object(map) => row_matches(map, username),
         Value::Array(rows) => rows
             .first()
-            .and_then(|row| row.get("username"))
-            .and_then(|u| u.as_str()),
-        _ => None,
-    };
-    found.map(|name| norm(name) == username).unwrap_or(false)
+            .and_then(|row| row.as_object())
+            .map(|map| row_matches(map, username))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn row_matches(map: &serde_json::Map<String, Value>, username: &str) -> bool {
+    match map.get("username").and_then(|u| u.as_str()) {
+        Some(name) => norm(name) == norm(username),
+        None => map.get("id").is_some() || map.get("user_id").is_some(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -267,12 +274,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         socket.on(
             "register",
             |socket: SocketRef, io: SocketIo, Data(data): Data<RegisterPayload>, state: State<AppState>| async move {
-                let Some(username) = data
-                    .username
-                    .as_deref()
-                    .map(norm)
-                    .filter(|s| !s.is_empty())
-                else {
+                let shown = data.username.unwrap_or_default();
+                let shown = shown.trim().to_string();
+                let username = norm(&shown);
+                if username.is_empty() {
                     let _ = socket.emit(
                         "register_error",
                         json!({ "message": "username required" }),
@@ -281,7 +286,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
 
                 let password = data.recovery_password.unwrap_or_default();
-                if !recovery_password_matches(&username, &password).await {
+                let mut proved = recovery_password_matches(&shown, &password).await;
+                if !proved && shown != username {
+                    proved = recovery_password_matches(&username, &password).await;
+                }
+                if !proved {
                     warn!("[register] rejected user={username}");
                     let _ = socket.emit(
                         "register_error",
