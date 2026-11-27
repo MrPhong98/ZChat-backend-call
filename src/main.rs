@@ -16,12 +16,15 @@ type OnlineMap = DashMap<String, String>;
 type SidMap = DashMap<String, String>;
 /// username -> the other username in the current call (both directions).
 type PeerMap = DashMap<String, String>;
+/// "from\nto" -> ICE candidates that arrived before the call was linked.
+type IceBuf = DashMap<String, Vec<Value>>;
 
 #[derive(Clone, Default)]
 struct AppState {
     online: Arc<OnlineMap>,
     sid_user: Arc<SidMap>,
     peer: Arc<PeerMap>,
+    ice_buf: Arc<IceBuf>,
 }
 
 #[inline]
@@ -42,6 +45,31 @@ fn linked(st: &AppState, a: &str, b: &str) -> bool {
         return false;
     }
     st.peer.get(a).map(|p| p.as_str() == b).unwrap_or(false)
+}
+
+fn ice_key(from: &str, to: &str) -> String {
+    format!("{from}\n{to}")
+}
+
+fn buffer_ice(st: &AppState, from: &str, to: &str, candidate: Value) {
+    let mut entry = st.ice_buf.entry(ice_key(from, to)).or_default();
+    if entry.len() < 64 {
+        entry.push(candidate);
+    }
+}
+
+fn flush_ice(socket: &SocketRef, st: &AppState, from: &str, to: &str) {
+    let Some((_, cands)) = st.ice_buf.remove(&ice_key(from, to)) else {
+        return;
+    };
+    for candidate in cands {
+        emit_to_user(
+            socket,
+            to,
+            "ice_candidate",
+            json!({ "from": from, "candidate": candidate }),
+        );
+    }
 }
 
 fn link_pair(st: &AppState, a: &str, b: &str) {
@@ -304,6 +332,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "iceRestart": data.ice_restart,
                     }),
                 );
+                flush_ice(&socket, &state, &from, &to);
+                flush_ice(&socket, &state, &to, &from);
                 info!(
                     "[call_user] {from} -> {to} iceRestart={}",
                     data.ice_restart
@@ -353,6 +383,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
                 if !linked(&state, &from, &to) {
+                    if is_online(&state, &from) && is_online(&state, &to) {
+                        if let Some(candidate) = data.candidate.clone() {
+                            buffer_ice(&state, &from, &to, candidate);
+                        }
+                    }
                     return;
                 }
                 emit_to_user(
